@@ -1,0 +1,76 @@
+version: 2
+
+models:
+  - name: skill_demand_daily
+    description: Daily job-posting count and average midpoint salary per normalized skill.
+    columns:
+      - name: skill_day_key
+        description: Surrogate primary key combining posted_date and skill.
+        data_tests:
+          - unique
+          - not_null
+      - name: posted_date
+        description: UTC calendar date of the job postings.
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('stg_postings')
+              field: posted_date
+      - name: skill
+        description: Normalized lowercase skill name.
+        data_tests:
+          - not_null
+      - name: posting_count
+        description: Distinct postings mentioning this skill on posted_date.
+        data_tests:
+          - not_null
+      - name: avg_salary_mid_usd
+        description: Mean salary midpoint (USD) across postings mentioning this skill that day.
+        data_tests:
+          - not_null
+
+  - name: top_skills_by_role
+    description: Ranked skill demand within each canonical engineering role.
+    columns:
+      - name: role_skill_key
+        description: Surrogate primary key combining role and skill.
+        data_tests:
+          - unique
+          - not_null
+      - name: role
+        description: Canonical engineering role category.
+        data_tests:
+          - not_null
+          - accepted_values:
+              values:
+                - data_engineer
+                - analytics_engineer
+                - backend_engineer
+                - ml_engineer
+                - platform_engineer
+          - relationships:
+              to: ref('stg_postings')
+              field: role
+      - name: skill
+        description: Normalized lowercase skill name present in skill_demand_daily.
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('skill_demand_daily')
+              field: skill
+      - name: posting_count
+        description: Distinct postings for this role mentioning this skill.
+        data_tests:
+          - not_null
+      - name: total_role_postings
+        description: Total distinct postings for this role across all skills.
+        data_tests:
+          - not_null
+      - name: share_of_role_postings
+        description: Fraction of postings for this role that request this skill.
+        data_tests:
+          - not_null
+      - name: skill_rank
+        description: 1-based rank of the skill within its role (1 = most demanded).
+        data_tests:
+          - not_null

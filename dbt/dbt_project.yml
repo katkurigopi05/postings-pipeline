@@ -1,0 +1,22 @@
+name: "postings_pipeline"
+version: "1.0.0"
+config-version: 2
+
+profile: "postings_pipeline"
+
+model-paths: ["models"]
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+# With default target.schema = "analytics", dbt creates:
+#   - staging views in analytics_staging
+#   - mart tables  in analytics_marts
+models:
+  postings_pipeline:
+    staging:
+      +materialized: view
+      +schema: staging
+    marts:
+      +materialized: table
+      +schema: marts

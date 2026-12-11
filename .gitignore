@@ -1,0 +1,33 @@
+# Secrets and local environment files (never commit)
+.env
+dbt/profiles.yml
+profiles.yml
+.databrickscfg
+
+# dbt build artifacts and logs
+target/
+dbt/target/
+dbt/dbt_packages/
+dbt/logs/
+logs/
+
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# Exported Parquet data for Databricks upload
+exports/
+*.parquet
+
+# Airflow local runtime artifacts (if run outside Docker)
+airflow.db
+airflow.cfg
+webserver_config.py
+standalone_admin_password.txt
+
+# OS files
+.DS_Store

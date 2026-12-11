@@ -1,0 +1,36 @@
+# Databricks Asset Bundle (DAB) for Stage 4 (optional, Databricks Free Edition).
+# Authenticate locally with `databricks auth login` (writes ~/.databrickscfg,
+# which is gitignored) before running `databricks bundle deploy`.
+
+bundle:
+  name: postings_pipeline
+
+variables:
+  input_path:
+    description: "Unity Catalog Volume path to the exported skill_demand_daily.parquet file."
+    default: "/Volumes/workspace/default/postings_exports/skill_demand_daily.parquet"
+  output_table:
+    description: "Target Unity Catalog Delta table for 7-day moving average skill trends."
+    default: "workspace.default.skill_trends_7d"
+
+resources:
+  jobs:
+    skill_trends_job:
+      name: "postings-pipeline-skill-trends"
+      # Omitting new_cluster / existing_cluster_id runs the notebook on Serverless
+      # compute, which is the supported compute model on Databricks Free Edition.
+      tasks:
+        - task_key: compute_skill_trends
+          notebook_task:
+            notebook_path: ./notebooks/skill_trends.py
+            base_parameters:
+              input_path: "${var.input_path}"
+              output_table: "${var.output_table}"
+
+targets:
+  dev:
+    mode: development
+    default: true
+    workspace:
+      # Workspace host comes from your local Databricks CLI profile (~/.databrickscfg).
+      root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}

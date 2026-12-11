@@ -1,0 +1,166 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  unit-tests:
+    name: Unit tests & syntax check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Byte-compile Python modules
+        run: python -m compileall -q producer consumer dags databricks tests
+
+      - name: Run pytest
+        run: python -m pytest -v
+
+  dbt-parse:
+    name: Validate dbt project & profiles.yml.example
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Parse dbt project against profiles.yml.example
+        env:
+          WAREHOUSE_DB_HOST: "127.0.0.1"
+          WAREHOUSE_DB_PORT: "5434"
+          WAREHOUSE_DB_NAME: "warehouse"
+          WAREHOUSE_DB_USER: "warehouse"
+          WAREHOUSE_DB_PASSWORD: "ci_parse_placeholder"
+          WAREHOUSE_DB_SCHEMA: "analytics"
+        run: |
+          mkdir -p /tmp/dbt-profiles
+          cp dbt/profiles.yml.example /tmp/dbt-profiles/profiles.yml
+          dbt parse --project-dir dbt --profiles-dir /tmp/dbt-profiles
+
+  integration:
+    name: End-to-end Kafka -> Postgres -> dbt
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        ports:
+          - 5434:5432
+        env:
+          POSTGRES_DB: warehouse
+          POSTGRES_USER: warehouse
+          POSTGRES_PASSWORD: warehouse_ci_password
+        options: >-
+          --health-cmd="pg_isready -U warehouse -d warehouse"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
+      kafka:
+        image: apache/kafka:4.0.0
+        ports:
+          - 9092:9092
+        env:
+          CLUSTER_ID: "4L6g3nShT-eMCtK--X86sw"
+          KAFKA_NODE_ID: 1
+          KAFKA_PROCESS_ROLES: "broker,controller"
+          KAFKA_LISTENERS: "PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093"
+          KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://127.0.0.1:9092"
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+          KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+          KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+          KAFKA_CONTROLLER_QUORUM_VOTERS: "1@localhost:9093"
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+          KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+          KAFKA_NUM_PARTITIONS: 3
+          KAFKA_HEAP_OPTS: "-Xmx512m -Xms256m"
+        options: >-
+          --health-cmd="/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092"
+          --health-interval=10s
+          --health-timeout=10s
+          --health-retries=12
+
+    env:
+      KAFKA_BOOTSTRAP_SERVERS: "127.0.0.1:9092"
+      KAFKA_TOPIC: "postings.raw"
+      KAFKA_CONSUMER_GROUP: "ci-postings-loader"
+      WAREHOUSE_DB_HOST: "127.0.0.1"
+      WAREHOUSE_DB_PORT: "5434"
+      WAREHOUSE_DB_NAME: "warehouse"
+      WAREHOUSE_DB_USER: "warehouse"
+      WAREHOUSE_DB_PASSWORD: "warehouse_ci_password"
+      WAREHOUSE_DB_SCHEMA: "analytics"
+      WAREHOUSE_MART_SCHEMA: "analytics_marts"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Produce 100 synthetic postings to Kafka
+        run: python producer/produce.py --count 100 --rate 0 --seed 42
+
+      - name: Consume batch and upsert into Postgres
+        run: python consumer/load.py --batch-size 500 --idle-timeout 3
+
+      - name: Replay same 100 events to verify idempotent upsert
+        run: |
+          python producer/produce.py --count 100 --rate 0 --seed 42
+          python consumer/load.py --batch-size 500 --idle-timeout 3
+          python - <<'EOF'
+          import os
+          import psycopg
+
+          with psycopg.connect(
+              host=os.environ["WAREHOUSE_DB_HOST"],
+              port=int(os.environ["WAREHOUSE_DB_PORT"]),
+              dbname=os.environ["WAREHOUSE_DB_NAME"],
+              user=os.environ["WAREHOUSE_DB_USER"],
+              password=os.environ["WAREHOUSE_DB_PASSWORD"],
+          ) as conn:
+              count = conn.execute("SELECT COUNT(*) FROM raw.postings").fetchone()[0]
+              assert count == 100, f"Expected 100 unique rows, got {count}"
+              print(f"Verified idempotency: raw.postings has exactly {count} rows.")
+          EOF
+
+      - name: Run dbt build (models + tests)
+        run: |
+          mkdir -p /tmp/dbt-profiles
+          cp dbt/profiles.yml.example /tmp/dbt-profiles/profiles.yml
+          dbt build --project-dir dbt --profiles-dir /tmp/dbt-profiles
+
+      - name: Export skill_demand_daily mart to Parquet and verify
+        run: |
+          python databricks/export_mart.py --output /tmp/skill_demand_daily.parquet
+          python - <<'EOF'
+          import pyarrow.parquet as pq
+
+          table = pq.read_table("/tmp/skill_demand_daily.parquet")
+          assert table.num_rows > 0, "Exported Parquet table is empty"
+          print(f"Exported Parquet verified: {table.num_rows} rows, schema={table.schema}")
+          EOF
