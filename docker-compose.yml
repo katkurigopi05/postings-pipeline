@@ -74,7 +74,7 @@ services:
       retries: 10
 
   airflow:
-    # Extends official apache/airflow:2.10.5-python3.12 with an isolated pipeline venv.
+    # Extends official apache/airflow:3.4.0-python3.12 with an isolated pipeline venv.
     build:
       context: .
       dockerfile: Dockerfile.airflow
@@ -90,18 +90,27 @@ services:
       warehouse-postgres:
         condition: service_healthy
     environment:
-      # Airflow core & metadata database (LocalExecutor inside a single standalone container).
+      # Airflow 3 core & metadata database (LocalExecutor + standalone api-server/scheduler/dag-processor/triggerer).
       AIRFLOW__CORE__EXECUTOR: "LocalExecutor"
+      # Cap LocalExecutor's pre-forked worker pool (default 32) to keep RAM well below mem_limit.
+      AIRFLOW__CORE__PARALLELISM: "4"
       # Airflow runs this for its database URL; see scripts/airflow_db_url.py.
-      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN_CMD: "python /opt/airflow/project/scripts/airflow_db_url.py postgresql+psycopg2"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN_CMD: "python /opt/airflow/project/scripts/airflow_db_url.py postgresql+psycopg"
       AIRFLOW_DB_USER: "${AIRFLOW_DB_USER:-airflow}"
       AIRFLOW_DB_PASSWORD: "${AIRFLOW_DB_PASSWORD:?}"
       AIRFLOW_DB_NAME: "${AIRFLOW_DB_NAME:-airflow}"
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
-      AIRFLOW__WEBSERVER__SECRET_KEY: "${AIRFLOW_WEBSERVER_SECRET_KEY:?}"
-      # Two gunicorn workers instead of the default four saves ~400 MB RAM.
-      AIRFLOW__WEBSERVER__WORKERS: "2"
+      # Airflow 3 API server (replaces Airflow 2 webserver) and Task Execution API endpoint.
+      AIRFLOW__API__SECRET_KEY: "${AIRFLOW_API_SECRET_KEY:?}"
+      AIRFLOW__API_AUTH__JWT_SECRET: "${AIRFLOW_JWT_SECRET:?}"
+      # Single uvicorn api-server worker keeps memory footprint small on 16 GB laptops.
+      AIRFLOW__API__WORKERS: "1"
+      AIRFLOW__CORE__EXECUTION_API_SERVER_URL: "http://localhost:8080/execution/"
+      # Airflow 3 SimpleAuthManager (replaces Airflow 2 FAB `airflow users create`).
+      AIRFLOW__CORE__AUTH_MANAGER: "airflow.api_fastapi.auth.managers.simple.simple_auth_manager.SimpleAuthManager"
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: "${AIRFLOW_ADMIN_USER:-admin}:admin"
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: "/opt/airflow/simple_auth_manager_passwords.json"
       AIRFLOW_ADMIN_USER: "${AIRFLOW_ADMIN_USER:-admin}"
       AIRFLOW_ADMIN_PASSWORD: "${AIRFLOW_ADMIN_PASSWORD:?}"
       # Pipeline runtime endpoints (internal Docker network addresses).
@@ -132,17 +141,26 @@ services:
       - bash
       - -c
       - |
-        airflow db migrate &&
-        (airflow users create \
-          --username "$${AIRFLOW_ADMIN_USER}" \
-          --password "$${AIRFLOW_ADMIN_PASSWORD}" \
-          --firstname Admin \
-          --lastname User \
-          --role Admin \
-          --email admin@example.com || true) &&
+        set -euo pipefail
+        airflow db migrate
+        # Seed SimpleAuthManager's passwords file from .env so the UI uses the configured
+        # admin password instead of generating a random password on every container rebuild.
+        python - <<'PY'
+        import json
+        import os
+
+        passwords_file = os.environ["AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE"]
+        fd = os.open(passwords_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(
+                {os.environ["AIRFLOW_ADMIN_USER"]: os.environ["AIRFLOW_ADMIN_PASSWORD"]},
+                handle,
+            )
+            handle.write("\n")
+        PY
         exec airflow standalone
     healthcheck:
-      test: ["CMD-SHELL", "curl --fail --silent http://localhost:8080/health > /dev/null"]
+      test: ["CMD-SHELL", "curl --fail --silent http://localhost:8080/api/v2/monitor/health > /dev/null"]
       interval: 20s
       timeout: 10s
       retries: 10
