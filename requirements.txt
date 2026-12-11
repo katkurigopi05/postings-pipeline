@@ -1,0 +1,7 @@
+# Pinned runtime and test dependencies for the producer, consumer, dbt, and export scripts.
+# Airflow itself is provided by the apache/airflow Docker image (see requirements-airflow.txt).
+confluent-kafka==2.8.0
+psycopg[binary]==3.2.6
+dbt-postgres==1.9.0
+pyarrow==19.0.1
+pytest==8.3.5

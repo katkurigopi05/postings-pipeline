@@ -1,0 +1,10 @@
+# Extends the official Apache Airflow 3 image with a separate virtualenv for the
+# Kafka consumer and dbt-postgres. Keeping pipeline dependencies isolated from
+# Airflow's own Python environment prevents version conflicts (e.g., pydantic,
+# packaging, protobuf) and avoids slow runtime pip installs on container start.
+FROM apache/airflow:3.4.0-python3.12
+
+COPY requirements.txt /tmp/requirements.txt
+
+RUN python -m venv /home/airflow/pipeline-venv \
+    && /home/airflow/pipeline-venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt

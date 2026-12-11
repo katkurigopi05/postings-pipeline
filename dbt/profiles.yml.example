@@ -1,0 +1,16 @@
+# Copy this file to dbt/profiles.yml before running dbt or Airflow.
+# dbt/profiles.yml is gitignored so local overrides can never leak secrets.
+# All connection details and passwords are read from environment variables.
+
+postings_pipeline:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: "{{ env_var('WAREHOUSE_DB_HOST', '127.0.0.1') }}"
+      port: "{{ env_var('WAREHOUSE_DB_PORT', '5434') | as_number }}"
+      user: "{{ env_var('WAREHOUSE_DB_USER', 'warehouse') }}"
+      password: "{{ env_var('WAREHOUSE_DB_PASSWORD') }}"
+      dbname: "{{ env_var('WAREHOUSE_DB_NAME', 'warehouse') }}"
+      schema: "{{ env_var('WAREHOUSE_DB_SCHEMA', 'analytics') }}"
+      threads: 2

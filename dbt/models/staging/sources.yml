@@ -1,0 +1,27 @@
+version: 2
+
+sources:
+  - name: raw
+    description: Raw landing schema populated by consumer/load.py from Kafka topic postings.raw.
+    schema: raw
+    tables:
+      - name: postings
+        description: Deduplicated job-posting events keyed by event_id.
+        columns:
+          - name: event_id
+            description: Deterministic UUIDv4 event identifier and primary key.
+            data_tests:
+              - unique
+              - not_null
+          - name: role
+            description: Canonical role category from the posting event.
+            data_tests:
+              - not_null
+          - name: skills
+            description: JSONB array of skills required by the posting.
+            data_tests:
+              - not_null
+          - name: posted_at
+            description: UTC timestamp when the synthetic posting was published.
+            data_tests:
+              - not_null

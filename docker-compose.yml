@@ -1,0 +1,172 @@
+# Local streaming & analytics stack (~3.6 GB total mem_limit ceiling).
+# Every published port binds 127.0.0.1 only and avoids reserved ports on this host.
+# ${VAR:?} makes Compose refuse to start, naming VAR, when it is unset: cp .env.example .env first.
+
+services:
+  kafka:
+    image: apache/kafka:4.0.0
+    container_name: postings-kafka
+    hostname: kafka
+    mem_limit: 1024m
+    ports:
+      - "127.0.0.1:${KAFKA_HOST_PORT:-9092}:9092"
+    environment:
+      # Single-broker KRaft mode (no ZooKeeper).
+      CLUSTER_ID: "4L6g3nShT-eMCtK--X86sw"
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      # Dual listeners: internal containers use kafka:29092; host scripts use 127.0.0.1:9092.
+      KAFKA_LISTENERS: "PLAINTEXT://0.0.0.0:29092,PLAINTEXT_HOST://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:29092,PLAINTEXT_HOST://127.0.0.1:${KAFKA_HOST_PORT:-9092}"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@localhost:9093"
+      # Single-broker replication defaults and instant local consumer group joins.
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 3
+      # Cap JVM heap well below mem_limit to avoid OOM kills on 16 GB laptops.
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms256m"
+    healthcheck:
+      # Override KAFKA_HEAP_OPTS so the healthcheck CLI does not inherit a 512 MB heap.
+      test: ["CMD-SHELL", "KAFKA_HEAP_OPTS='-Xmx128m -Xms64m' /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:29092 > /dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 25s
+
+  airflow-postgres:
+    image: postgres:16
+    container_name: postings-airflow-postgres
+    mem_limit: 384m
+    # Internal metadata database only: no host port published.
+    environment:
+      POSTGRES_DB: "${AIRFLOW_DB_NAME:-airflow}"
+      POSTGRES_USER: "${AIRFLOW_DB_USER:-airflow}"
+      POSTGRES_PASSWORD: "${AIRFLOW_DB_PASSWORD:?}"
+    volumes:
+      - airflow_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  warehouse-postgres:
+    image: postgres:16
+    container_name: postings-warehouse-postgres
+    mem_limit: 512m
+    ports:
+      - "127.0.0.1:${WAREHOUSE_DB_PORT:-5434}:5432"
+    environment:
+      POSTGRES_DB: "${WAREHOUSE_DB_NAME:-warehouse}"
+      POSTGRES_USER: "${WAREHOUSE_DB_USER:-warehouse}"
+      POSTGRES_PASSWORD: "${WAREHOUSE_DB_PASSWORD:?}"
+    volumes:
+      - warehouse_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  airflow:
+    # Extends official apache/airflow:3.4.0-python3.12 with an isolated pipeline venv.
+    build:
+      context: .
+      dockerfile: Dockerfile.airflow
+    container_name: postings-airflow
+    mem_limit: 1792m
+    ports:
+      - "127.0.0.1:${AIRFLOW_WEB_PORT:-8082}:8080"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      airflow-postgres:
+        condition: service_healthy
+      warehouse-postgres:
+        condition: service_healthy
+    environment:
+      # Airflow 3 core & metadata database (LocalExecutor + standalone api-server/scheduler/dag-processor/triggerer).
+      AIRFLOW__CORE__EXECUTOR: "LocalExecutor"
+      # Cap LocalExecutor's pre-forked worker pool (default 32) to keep RAM well below mem_limit.
+      AIRFLOW__CORE__PARALLELISM: "4"
+      # Airflow runs this for its database URL; see scripts/airflow_db_url.py.
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN_CMD: "python /opt/airflow/project/scripts/airflow_db_url.py postgresql+psycopg"
+      AIRFLOW_DB_USER: "${AIRFLOW_DB_USER:-airflow}"
+      AIRFLOW_DB_PASSWORD: "${AIRFLOW_DB_PASSWORD:?}"
+      AIRFLOW_DB_NAME: "${AIRFLOW_DB_NAME:-airflow}"
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+      # Airflow 3 API server (replaces Airflow 2 webserver) and Task Execution API endpoint.
+      AIRFLOW__API__SECRET_KEY: "${AIRFLOW_API_SECRET_KEY:?}"
+      AIRFLOW__API_AUTH__JWT_SECRET: "${AIRFLOW_JWT_SECRET:?}"
+      # Single uvicorn api-server worker keeps memory footprint small on 16 GB laptops.
+      AIRFLOW__API__WORKERS: "1"
+      AIRFLOW__CORE__EXECUTION_API_SERVER_URL: "http://localhost:8080/execution/"
+      # Airflow 3 SimpleAuthManager (replaces Airflow 2 FAB `airflow users create`).
+      AIRFLOW__CORE__AUTH_MANAGER: "airflow.api_fastapi.auth.managers.simple.simple_auth_manager.SimpleAuthManager"
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: "${AIRFLOW_ADMIN_USER:-admin}:admin"
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: "/opt/airflow/simple_auth_manager_passwords.json"
+      AIRFLOW_ADMIN_USER: "${AIRFLOW_ADMIN_USER:-admin}"
+      AIRFLOW_ADMIN_PASSWORD: "${AIRFLOW_ADMIN_PASSWORD:?}"
+      # Pipeline runtime endpoints (internal Docker network addresses).
+      PIPELINE_PROJECT_DIR: "/opt/airflow/project"
+      PIPELINE_PYTHON: "/home/airflow/pipeline-venv/bin/python"
+      DBT_BIN: "/home/airflow/pipeline-venv/bin/dbt"
+      DBT_PROFILES_DIR: "/opt/airflow/project/dbt"
+      DBT_TARGET_PATH: "/tmp/dbt_target"
+      DBT_LOG_PATH: "/tmp/dbt_logs"
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:29092"
+      KAFKA_TOPIC: "${KAFKA_TOPIC:-postings.raw}"
+      KAFKA_CONSUMER_GROUP: "${KAFKA_CONSUMER_GROUP:-postings-warehouse-loader}"
+      CONSUMER_BATCH_SIZE: "${CONSUMER_BATCH_SIZE:-500}"
+      CONSUMER_POLL_TIMEOUT_SEC: "${CONSUMER_POLL_TIMEOUT_SEC:-5}"
+      WAREHOUSE_DB_HOST: "warehouse-postgres"
+      WAREHOUSE_DB_PORT: "5432"
+      WAREHOUSE_DB_NAME: "${WAREHOUSE_DB_NAME:-warehouse}"
+      WAREHOUSE_DB_USER: "${WAREHOUSE_DB_USER:-warehouse}"
+      WAREHOUSE_DB_PASSWORD: "${WAREHOUSE_DB_PASSWORD:?}"
+      WAREHOUSE_DB_SCHEMA: "${WAREHOUSE_DB_SCHEMA:-analytics}"
+    volumes:
+      - ./dags:/opt/airflow/dags:ro
+      - ./consumer:/opt/airflow/project/consumer:ro
+      - ./producer:/opt/airflow/project/producer:ro
+      - ./scripts:/opt/airflow/project/scripts:ro
+      - ./dbt:/opt/airflow/project/dbt
+    command:
+      - bash
+      - -c
+      - |
+        set -euo pipefail
+        airflow db migrate
+        # Seed SimpleAuthManager's passwords file from .env so the UI uses the configured
+        # admin password instead of generating a random password on every container rebuild.
+        python - <<'PY'
+        import json
+        import os
+
+        passwords_file = os.environ["AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE"]
+        fd = os.open(passwords_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(
+                {os.environ["AIRFLOW_ADMIN_USER"]: os.environ["AIRFLOW_ADMIN_PASSWORD"]},
+                handle,
+            )
+            handle.write("\n")
+        PY
+        exec airflow standalone
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail --silent http://localhost:8080/api/v2/monitor/health > /dev/null"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+volumes:
+  airflow_pgdata:
+  warehouse_pgdata:
