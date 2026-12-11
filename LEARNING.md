@@ -104,25 +104,25 @@ PostgreSQL 16 serves two completely separate roles in two isolated containers: `
 
 ### What it does in this project
 
-Airflow orchestrates the micro-batch pipeline every 10 minutes via the `postings_pipeline` DAG (`consume_and_load >> dbt_build`). It runs inside a single container built from `Dockerfile.airflow` using `airflow standalone` with `LocalExecutor` backed by `airflow-postgres`. Both tasks run via `BashOperator` pointing at a dedicated virtualenv (`/home/airflow/pipeline-venv`) so pipeline and dbt dependencies stay isolated from Airflow's own packages.
+Airflow 3 (`3.4.0`) orchestrates the micro-batch pipeline every 10 minutes via the `postings_pipeline` DAG (`consume_and_load >> dbt_build`). It runs inside a single container built from `Dockerfile.airflow` using `airflow standalone` with `LocalExecutor` backed by `airflow-postgres`. In Airflow 3, `airflow standalone` launches four processes: the FastAPI/uvicorn **`api-server`** (which replaces Airflow 2's Flask/gunicorn `webserver` and serves the UI, REST API v2, `/api/v2/monitor/health`, and the Task Execution API), the **`scheduler`**, a standalone **`dag-processor`**, and the **`triggerer`**. Authentication uses Airflow 3's default **`SimpleAuthManager`** (configured with `AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS` and a startup-seeded passwords JSON file from `.env`, replacing Airflow 2's `airflow users create`). Both tasks use `BashOperator` from `airflow.providers.standard.operators.bash` (with `airflow.sdk.DAG`) pointing at a dedicated virtualenv (`/home/airflow/pipeline-venv`) so pipeline and dbt dependencies stay isolated from Airflow's own packages.
 
 ### Files to read in order
 
-1. `Dockerfile.airflow` (extending `apache/airflow` with an isolated pipeline virtualenv)
-2. `docker-compose.yml` (the `airflow` service — `LocalExecutor`, worker cap, internal endpoints, bind mounts)
-3. `dags/postings_pipeline.py` (DAG schedule, `catchup=False`, `max_active_runs=1`, retries, task dependencies)
-4. `requirements-airflow.txt` (constraints URL convention for local installs)
-5. `tests/test_dag.py` (automated DAG import & dependency graph verification)
+1. `Dockerfile.airflow` (extending `apache/airflow:3.4.0-python3.12` with an isolated pipeline virtualenv)
+2. `docker-compose.yml` (the `airflow` service — `LocalExecutor`, `api-server` worker cap, `SimpleAuthManager`, JWT/API secrets, `/api/v2/monitor/health` healthcheck, internal endpoints, bind mounts)
+3. `dags/postings_pipeline.py` (Airflow 3 `airflow.sdk.DAG`, `airflow.providers.standard.operators.bash.BashOperator`, schedule, `catchup=False`, `max_active_runs=1`, retries, task dependencies)
+4. `requirements-airflow.txt` (Airflow 3.4.0 + `apache-airflow-providers-standard` with the official constraints URL for local installs)
+5. `tests/test_dag.py` (automated DAG import, standard-provider `BashOperator` check, and dependency graph verification)
 
 ### Hands-on exercises
 
-1. **Inspect the DAG graph and trigger a manual run:** Open `http://127.0.0.1:8082`, open `postings_pipeline`, switch to the **Graph** view, unpause or trigger a run, and read task logs for both `consume_and_load` and `dbt_build`.
+1. **Check the Airflow 3 health endpoint and trigger a manual run:** Verify `curl http://127.0.0.1:8082/api/v2/monitor/health` reports `healthy` for `metadatabase`, `scheduler`, and `dag_processor`, then open `http://127.0.0.1:8082`, log in via `SimpleAuthManager`, open `postings_pipeline`, switch to the **Graph** view, unpause/trigger a run, and read task logs for both `consume_and_load` and `dbt_build`.
 2. **Test task retry behavior:** Temporarily stop `warehouse-postgres` (`docker compose stop warehouse-postgres`), trigger `postings_pipeline`, observe `consume_and_load` enter `up_for_retry` (and see `dbt_build` stay `upstream_failed`/unrun), then start `warehouse-postgres` again (`docker compose start warehouse-postgres`) and watch the retry succeed cleanly!
 3. **Run an empty-batch DAG tick:** With no new messages in Kafka, trigger `postings_pipeline`. Verify `consume_and_load` logs `consumed=0` and exits `0`, and `dbt_build` still passes all tests.
-4. **Run the Airflow CLI inside the container:**
+4. **Run the Airflow 3 CLI inside the container:**
    ```bash
    docker compose exec airflow airflow dags list
-   docker compose exec airflow airflow tasks list postings_pipeline --tree
+   docker compose exec airflow airflow tasks list postings_pipeline
    ```
 
 ### Interview questions & short answers
@@ -130,11 +130,11 @@ Airflow orchestrates the micro-batch pipeline every 10 minutes via the `postings
 1. **Why set `catchup=False` and `max_active_runs=1` on `postings_pipeline`?**
    With `start_date` in the past and a 10-minute schedule, `catchup=True` would immediately spawn thousands of historical backfill runs. Because our consumer drains Kafka offsets rather than querying date-partitioned files, backfilling empty time intervals makes no sense; `max_active_runs=1` also prevents overlapping runs from racing on the same dbt tables or consumer group.
 2. **Why install `requirements.txt` into a separate `/home/airflow/pipeline-venv` in `Dockerfile.airflow` instead of installing into Airflow's Python environment?**
-   `dbt-core` and `apache-airflow` frequently pin conflicting transitive dependencies (`pydantic`, `packaging`, `protobuf`). A dedicated virtualenv avoids dependency hell and mimics production isolation patterns (`ExternalPythonOperator` / `KubernetesPodOperator`) while keeping DAG parsing fast because the scheduler never imports `confluent-kafka` or `psycopg`.
-3. **What is the difference between `LocalExecutor`, `SequentialExecutor`, and `CeleryExecutor`?**
-   `SequentialExecutor` runs one task at a time against SQLite (not production-safe). `LocalExecutor` runs tasks in parallel subprocesses on a single node backed by PostgreSQL—ideal for a ~3.6 GB local stack. `CeleryExecutor` (or `KubernetesExecutor`) scales horizontally across worker nodes via a broker or Kubernetes API.
+   `dbt-core` and `apache-airflow` frequently pin conflicting transitive dependencies (`pydantic`, `packaging`, `protobuf`). A dedicated virtualenv avoids dependency hell and mimics production isolation patterns (`ExternalPythonOperator` / `KubernetesPodOperator`) while keeping DAG parsing fast because the `dag-processor` never imports `confluent-kafka` or `psycopg`.
+3. **What changed architecturally between Airflow 2 and Airflow 3 in this stack?**
+   Airflow 3 replaces the Flask/gunicorn `webserver` with a FastAPI/uvicorn **`api-server`** (exposing `/api/v2/monitor/health` and the Task Execution API secured by `AIRFLOW__API_AUTH__JWT_SECRET`), runs **`dag-processor`** as a separate process from the scheduler, moves core operators like `BashOperator` into `apache-airflow-providers-standard` (with `airflow.sdk.DAG`), and defaults to **`SimpleAuthManager`** for local dev instead of Flask-AppBuilder (`FabAuthManager` / `airflow users create`). For scaling beyond a single node, `LocalExecutor` can be swapped for `CeleryExecutor` or `KubernetesExecutor` and `SimpleAuthManager` for FAB/Keycloak.
 4. **Why does `dags/postings_pipeline.py` keep imports minimal at module top-level?**
-   Airflow's DagFileProcessor re-imports every Python file in `dags/` every ~30 seconds. Heavy imports, database connections, or Kafka clients at top-level slow down parsing, burn memory, and break unit tests; moving runtime execution into task operators keeps parsing sub-second.
+   Airflow 3's standalone `dag-processor` re-parses every Python file in `dags/` periodically (isolated from the scheduler so the scheduler never executes user DAG code). Heavy imports, database connections, or Kafka clients at top-level slow down parsing, burn memory, and break unit tests; moving runtime execution into `BashOperator` keeps parsing sub-second.
 5. **What happens if `consume_and_load` succeeds and `dbt_build` fails?**
    Airflow marks `consume_and_load` as `success` and retries only `dbt_build` (up to `retries=2` with `retry_delay=2 minutes`). Even if someone clears the whole DAG run and re-runs `consume_and_load`, Kafka offsets were already committed and Postgres upserts are idempotent, so re-running is safe.
 

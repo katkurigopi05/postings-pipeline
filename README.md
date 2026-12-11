@@ -40,7 +40,7 @@ flowchart LR
 | --- | --- | --- |
 | Kafka (KRaft broker) | `127.0.0.1:9092` | Internal containers connect via `kafka:29092` |
 | Warehouse PostgreSQL 16 | `127.0.0.1:5434` | Internal containers connect via `warehouse-postgres:5432` |
-| Airflow Web UI | `http://127.0.0.1:8082` | Login uses `AIRFLOW_ADMIN_USER` / `AIRFLOW_ADMIN_PASSWORD` from `.env` |
+| Airflow API Server & UI | `http://127.0.0.1:8082` | Airflow 3 `api-server` + `SimpleAuthManager`; login uses `AIRFLOW_ADMIN_USER` / `AIRFLOW_ADMIN_PASSWORD` from `.env` |
 | Airflow Metadata PostgreSQL 16 | *(internal only)* | Not published on the host |
 
 ## Run it in 5 commands
@@ -64,11 +64,12 @@ make load && make dbt-build
 
 ### Triggering through Airflow
 
-Once `make up` finishes (wait ~45–60 seconds for Airflow healthcheck):
+Once `make up` finishes (wait ~45–60 seconds for the Airflow 3 `api-server` healthcheck at `http://127.0.0.1:8082/api/v2/monitor/health`):
 
-1. Open **http://127.0.0.1:8082** and log in with the credentials in `.env` (default `admin` / `admin_local_dev`).
-2. Find the **`postings_pipeline`** DAG, unpause it to enable the 10-minute schedule, or click **Trigger DAG** (or run from your terminal):
+1. Open **http://127.0.0.1:8082** and log in with the credentials in `.env` (default `admin` / `admin_local_dev`, managed by Airflow 3's `SimpleAuthManager`).
+2. Find the **`postings_pipeline`** DAG, unpause it to enable execution, and click **Trigger DAG** (or run from your terminal):
    ```bash
+   docker compose exec airflow airflow dags unpause postings_pipeline
    docker compose exec airflow airflow dags trigger postings_pipeline
    ```
 3. Inspect the warehouse tables in Postgres:
@@ -83,7 +84,7 @@ Once `make up` finishes (wait ~45–60 seconds for Airflow healthcheck):
 make test
 ```
 
-`tests/test_dag.py` automatically skips if `apache-airflow` is not installed in your host `.venv` (Airflow runs inside its Docker image; see `requirements-airflow.txt` if you want to install it locally too).
+`tests/test_dag.py` automatically skips if `apache-airflow` 3.x (`airflow.sdk` and `apache-airflow-providers-standard`) is not installed in your host `.venv` (Airflow runs inside its Docker image; see `requirements-airflow.txt` if you want to install it locally too).
 
 ## Teardown
 
@@ -101,7 +102,7 @@ make test
 
 - **`Missing .env` or `Missing dbt/profiles.yml`**: Run command 1 above (`cp .env.example .env && cp dbt/profiles.yml.example dbt/profiles.yml`). Both files are intentionally gitignored so secrets are never committed.
 - **Port already in use**: Ports `9092`, `5434`, and `8082` are configurable via `KAFKA_HOST_PORT`, `WAREHOUSE_DB_PORT`, and `AIRFLOW_WEB_PORT` in `.env`. Avoid reserved ports (`3000`, `3001`, `3002`, `5050`, `5432`, `5433`, `6379`, `8000`).
-- **Airflow container is unhealthy or OOM-killed**: Check Docker Desktop → Settings → Resources and ensure at least **5–6 GB** of memory is allocated to Docker (the stack's combined `mem_limit` is ~3.6 GB, plus container overhead). Check logs with `docker compose logs airflow`.
+- **Airflow container is unhealthy or OOM-killed**: Check Docker Desktop → Settings → Resources and ensure at least **5–6 GB** of memory is allocated to Docker (the stack's combined `mem_limit` is ~3.6 GB, plus container overhead). Check the Airflow 3 health endpoint (`curl http://127.0.0.1:8082/api/v2/monitor/health`) and container logs (`docker compose logs airflow`).
 - **`make produce` fails right after `make up`**: Wait until `docker compose ps` shows `kafka` as `healthy` (KRaft initialization usually takes 15–25 seconds).
 - **`dbt build` fails with `relation "raw.postings" does not exist`**: Run `make load` (or trigger `postings_pipeline`) first; `consumer/load.py` creates `raw.postings` idempotently before inserting rows.
 - **`dbt build` in Airflow fails on profile not found**: Ensure `dbt/profiles.yml` exists on the host (it is mounted into `/opt/airflow/project/dbt`).
