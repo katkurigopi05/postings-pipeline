@@ -1,5 +1,6 @@
 # Local streaming & analytics stack (~3.6 GB total mem_limit ceiling).
 # Every published port binds 127.0.0.1 only and avoids reserved ports on this host.
+# ${VAR:?} makes Compose refuse to start, naming VAR, when it is unset: cp .env.example .env first.
 
 services:
   kafka:
